@@ -39,7 +39,7 @@ const persist = () => sessionStorage.setItem(key, JSON.stringify(d));
 let step = "home",
   selected = 0,
   extra = false,
-  domainPage = 0,
+  domainContext = "",
   seq = 0,
   scrollBefore = 0;
 async function api(endpoint, data) {
@@ -272,7 +272,16 @@ function go(to) {
       "One standard .com is included. We’ll confirm registration during setup.",
       `<div id="names"></div>${button("suggest", "↻  Suggest more", "alt")}<label>Check your own .com<div class="inline"><input name="customdomain" placeholder="yourbusiness.com" maxlength="75" autocapitalize="none">${button("check", "Check", "alt")}</div></label>${d.site ? button("keep", "Use my current domain instead", "alt") : ""}<div id="choice"></div>${next("review", "Review my order")}`,
     );
-    suggest();
+    const context = JSON.stringify([d.business, d.areas, d.trade]);
+    if (context !== domainContext) {
+      if (domainContext) d.domain = "";
+      domainContext = context;
+      domainResults.clear();
+    }
+    if (domainResults.size) {
+      renderDomains([...domainResults.keys()]);
+      choice();
+    } else suggest();
     return;
   }
   if (to === "review")
@@ -313,7 +322,6 @@ window.onpopstate = () => {
 function choose(i) {
   d.design = designs[i][0];
   selected = i;
-  domainPage = 0;
   if (step === "preview") {
     afterExit = returnStep === "review" ? "review" : "domains";
     history.back();
@@ -324,14 +332,15 @@ const slug = (t) =>
     .toLowerCase()
     .normalize("NFD")
     .replace(/[^a-z0-9]/g, "");
-function suggest() {
+const domainResults = new Map();
+function nextDomains() {
   const base =
     slug(d.business.replace(/\b(LLC|inc|ltd)\.?$/i, "")).slice(0, 37) ||
     slug(d.trade) ||
     "local";
   const town = slug(split(d.areas)[0]).slice(0, 16),
     trade = slug(d.trade).slice(0, 17);
-  let names = [
+  const names = [
     base,
     base + town,
     "get" + base,
@@ -353,13 +362,38 @@ function suggest() {
     base + "local",
     "go" + base,
   ];
-  names = [...new Set(names)].filter((s) => s && s.length <= 63);
-  let batch = names.slice(domainPage * 5, domainPage * 5 + 5);
-  if (batch.length < 5) {
-    domainPage = 0;
-    batch = names.slice(0, 5);
+  return [...new Set(names)]
+    .filter((s) => s && s.length <= 63)
+    .map((s) => s + ".com")
+    .filter((n) => !domainResults.has(n))
+    .slice(0, 5);
+}
+function suggest() {
+  const names = nextDomains();
+  if (names.length) return lookup(names);
+}
+function renderDomains(names) {
+  const list = $("#names");
+  for (const name of names) {
+    let row = list.querySelector('[data-value="' + CSS.escape(name) + '"]');
+    if (!row) {
+      row = document.createElement("button");
+      row.type = "button";
+      row.className = "domain";
+      row.dataset.do = "domain";
+      row.dataset.value = name;
+      list.append(row);
+    }
+    const status = domainResults.get(name);
+    row.disabled = status !== "available";
+    const tag = document.createElement("span");
+    tag.textContent =
+      { available: "Available", taken: "Taken", unknown: "Unverified" }[
+        status
+      ] || "Invalid";
+    row.replaceChildren(name, tag);
   }
-  lookup(batch.map((s) => s + ".com"));
+  $("[data-do=suggest]").hidden = !nextDomains().length;
 }
 function choice() {
   $("#choice").textContent = d.domain ? "Selected · " + d.domain : "";
@@ -368,33 +402,43 @@ function choice() {
     .querySelectorAll(".domain")
     .forEach((b) => b.classList.toggle("chosen", b.dataset.value === d.domain));
 }
-async function lookup(names) {
+async function lookup(names, custom = false) {
   const current = ++seq;
+  const more = $("[data-do=suggest]"),
+    check = $("[data-do=check]");
+  const trigger = custom ? check : more;
+  const label = trigger.textContent;
+  const previous = d.domain;
+  more.disabled = check.disabled = true;
+  trigger.textContent = custom ? "Checking…" : "Checking availability…";
   choice();
-  $("#names").innerHTML = "<p>Checking availability…</p>";
   error("");
   try {
     const result = await api("domains", { names });
     if (seq !== current) return;
-    $("#names").innerHTML = names
-      .map(
-        (name, j) =>
-          `<button class="domain" data-do="domain" data-value="${esc(name)}" ${result[name] === "available" ? "" : "disabled"}>${esc(name)}<span>${{ available: "Available", taken: "Taken", unknown: "Unverified" }[result[name]] || "Invalid"}</span></button>`,
-      )
-      .join("");
-    if (
-      !d.domain ||
-      (names.includes(d.domain) && result[d.domain] !== "available")
-    )
-      d.domain = names.find((n) => result[n] === "available") || "";
-    if (names.every((n) => result[n] === "unknown"))
+    if (names.every((n) => result[n] === "unknown")) {
       error("The registry didn’t reply. Try checking again.");
+      return;
+    }
+    for (const name of names) domainResults.set(name, result[name]);
+    renderDomains(names);
+    if (names.includes(d.domain) && result[d.domain] !== "available")
+      d.domain = "";
+    if (custom && result[names[0]] === "available" && d.domain === previous)
+      d.domain = names[0];
+    if (!d.domain)
+      d.domain =
+        [...domainResults.keys()].find(
+          (n) => domainResults.get(n) === "available",
+        ) || "";
     choice();
     persist();
   } catch (e) {
+    if (seq === current) error(e.message);
+  } finally {
     if (seq === current) {
-      $("#names").innerHTML = "";
-      error(e.message);
+      more.disabled = check.disabled = false;
+      trigger.textContent = label;
     }
   }
 }
@@ -514,7 +558,6 @@ root.onclick = async (e) => {
       d.domain = "";
       d.previous = d.business;
     }
-    domainPage = 0;
   }
   if (id === "more") {
     extra = true;
@@ -531,12 +574,7 @@ root.onclick = async (e) => {
   if (id === "exit") return history.back();
   if (id === "select" || id.startsWith("choose-"))
     return choose(id === "select" ? selected : +id.split("-")[1]);
-  if (id === "suggest") {
-    d.keep = false;
-    d.domain = "";
-    domainPage++;
-    return suggest();
-  }
+  if (id === "suggest") return suggest();
   if (id === "check") {
     let name = $("[name=customdomain]")
       .value.trim()
@@ -548,8 +586,7 @@ root.onclick = async (e) => {
     if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.com$/.test(name))
       return error("Enter a .com name without spaces.");
     d.keep = false;
-    d.domain = "";
-    return lookup([name]);
+    return lookup([name], true);
   }
   if (id === "domain") {
     d.domain = btn.dataset.value;
